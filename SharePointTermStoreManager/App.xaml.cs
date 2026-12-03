@@ -27,7 +27,7 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         Settings = SettingsStore.Load();
-        // Removes the previous .exe an update renamed out of the way, and installed downloads.
+        // Removes the previous version an update moved aside (app.old), and installed downloads.
         UpdateService.CleanUpAfterUpdate();
         // If the .exe has moved, keep its Start menu shortcut pointing at this one.
         StartMenuShortcut.KeepCurrent();

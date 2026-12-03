@@ -113,9 +113,9 @@ public sealed partial class LogEntry : ObservableObject
     /// <summary>Every value in the entry (one per line), plus the shown time and action, for the log's search box.</summary>
     public string SearchText { get; }
 
-    /// <summary>Shown expanded (the JSON visible) or collapsed to its header.</summary>
+    /// <summary>Shown expanded (the JSON visible) or collapsed to its header (the default).</summary>
     [ObservableProperty]
-    private bool _isExpanded = true;
+    private bool _isExpanded;
 
     // ---- Display -------------------------------------------------------------------------------------------
 

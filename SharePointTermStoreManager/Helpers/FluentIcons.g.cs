@@ -63,6 +63,7 @@ public static partial class FluentIcons
     public const string AppGeneric = "\uE05C"; // ic_fluent_app_generic_20_regular
     public const string Whiteboard = "\uF8AA"; // ic_fluent_whiteboard_20_regular
     public const string DatabaseSearch = "\uE472"; // ic_fluent_database_search_20_regular
+    public const string ArrowSync = "\uF190"; // ic_fluent_arrow_sync_20_regular
     public const string FolderOpen = "\uF42E"; // ic_fluent_folder_open_20_regular
     public const string DocumentOnePage = "\uF399"; // ic_fluent_document_one_page_20_regular
     public const string DocumentEdit = "\uF386"; // ic_fluent_document_edit_20_regular
@@ -183,6 +184,7 @@ public static partial class FluentIcons
         [nameof(AppGeneric)] = AppGeneric,
         [nameof(Whiteboard)] = Whiteboard,
         [nameof(DatabaseSearch)] = DatabaseSearch,
+        [nameof(ArrowSync)] = ArrowSync,
         [nameof(FolderOpen)] = FolderOpen,
         [nameof(DocumentOnePage)] = DocumentOnePage,
         [nameof(DocumentEdit)] = DocumentEdit,

@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using SharePointTermStoreManager.Helpers;
 using SharePointTermStoreManager.Models;
 using SharePointTermStoreManager.Services;
@@ -76,6 +77,8 @@ public sealed partial class MainWindow : Window
         // Clicking a parent in the editor's breadcrumb selects it, as clicking it in the tree would.
         Editor.PathItemInvoked += async (_, node) => await SelectAsync(node);
         App.Settings.CurrentProfileChanged += (_, _) => UpdateProfileDisplay();
+        App.TermStore.SearchIndexChanged += TermStore_SearchIndexChanged;
+        SetUpIndexIcon();
 
         NavView.SelectedItem = TermStoreNavItem;
         UpdateProfileDisplay();
@@ -267,7 +270,7 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Asks whether to install a downloaded update now. Installing replaces the .exe the app runs from and
+    /// Asks whether to install a downloaded update now. Installing closes the app, replaces its files and
     /// restarts it; unsaved changes in the details pane are offered for saving first.
     /// </summary>
     public async Task OfferUpdateAsync(UpdateInfo update, bool fromStartup = false)
@@ -277,7 +280,7 @@ public sealed partial class MainWindow : Window
         content.Children.Add(new TextBlock
         {
             Text = $"Version {version} has been downloaded (you have {UpdateService.CurrentVersion.ToString(3)}). " +
-                   "The app will close, replace its .exe with the new version and start again.",
+                   "The app will close, replace its files with the new version and start again.",
             TextWrapping = TextWrapping.Wrap,
         });
         if (!string.IsNullOrWhiteSpace(update.Notes))
@@ -334,11 +337,7 @@ public sealed partial class MainWindow : Window
 
         try
         {
-            if (!UpdateService.Install(update))
-            {
-                ShowStatus("The update wasn't installed: Windows needs administrator permission to replace the app in its folder.", InfoBarSeverity.Warning);
-                return;
-            }
+            UpdateService.Install(update);
         }
         catch (Exception ex)
         {
@@ -346,7 +345,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        // The new version has started; close this one without asking again.
+        // The installer is waiting for this instance to exit; close it without asking again.
         _closeConfirmed = true;
         Application.Current.Exit();
     }
@@ -365,6 +364,10 @@ public sealed partial class MainWindow : Window
                 break;
             case "export":
                 ShowExport();
+                break;
+            case "index":
+                UpdateIndexIndicator();
+                IndexTip.IsOpen = true; // light dismiss closes it
                 break;
             case "profile":
                 ShowProfileMenu();
@@ -407,6 +410,210 @@ public sealed partial class MainWindow : Window
         NavView.SelectedItem = item;
         foreach (var view in new UIElement[] { TermStoreView, LogView, ExportView, SettingsView })
             view.Visibility = view == page ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // ---- Search index status -------------------------------------------------------------------------------
+
+    private static readonly Windows.UI.ViewManagement.UISettings s_uiSettings = new();
+
+    /// <summary>Spins the index icon while the index is being read; null when still.</summary>
+    private Storyboard? _indexSpin;
+
+    /// <summary>Whether the index is working, so the icon should spin (once its pivot is measured).</summary>
+    private bool _indexSpinWanted;
+
+    /// <summary>The spin's pivot has been measured (<see cref="MeasureSyncPivotAsync"/>); true while measuring too.</summary>
+    private bool _syncPivotMeasured, _measuringSyncPivot;
+
+    /// <summary>1 while an indicator update is queued: index reads report from several threads, often in bursts.</summary>
+    private int _indexUpdateQueued;
+
+    private void SetUpIndexIcon()
+    {
+        IndexTipFootnote.Text =
+            "Searches use this index to match synonyms, and to match names when a picker searches one term set. " +
+            "It's read again in the background after changes you make here, when you refresh the term store, and " +
+            $"when a search finds it more than {TermStoreService.SearchIndexLifetime.TotalMinutes:0} minutes old.";
+        UpdateIndexIndicator();
+    }
+
+    private void TermStore_SearchIndexChanged(object? sender, string profileId)
+    {
+        if (Interlocked.Exchange(ref _indexUpdateQueued, 1) == 1) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            Volatile.Write(ref _indexUpdateQueued, 0);
+            UpdateIndexIndicator();
+        });
+    }
+
+    /// <summary>Shows the current profile's search index status on its nav item and in its teaching tip.</summary>
+    private void UpdateIndexIndicator()
+    {
+        var status = _storeLoaded && CurrentProfile is { } profile ? App.TermStore.GetSearchIndexStatus(profile) : null;
+        var state = status?.State ?? SearchIndexState.NotStarted;
+        bool working = state is SearchIndexState.Building or SearchIndexState.Updating;
+
+        IndexIcon.Glyph = working ? FluentIcons.ArrowSync : FluentIcons.DatabaseSearch;
+        SetIndexSpinning(working);
+        IndexBadge.Visibility = state == SearchIndexState.Incomplete ? Visibility.Visible : Visibility.Collapsed;
+
+        string summary = (state, status) switch
+        {
+            (SearchIndexState.Building, { TermSetCount: 0 }) => "Building: finding term sets…",
+            (SearchIndexState.Building, { } s) => $"Building: {s.TermSetsRead:N0} of {s.TermSetCount:N0} term sets read…",
+            (SearchIndexState.Updating, { TermSetsReading: 0 }) => "Checking for new term sets…",
+            (SearchIndexState.Updating, { TermSetsReading: 1 }) => "Updating 1 term set…",
+            (SearchIndexState.Updating, { } s) => $"Updating {s.TermSetsReading:N0} term sets…",
+            (SearchIndexState.Ready, { OldestRead: { } at }) => $"Up to date as of {FormatTime(at)}",
+            (SearchIndexState.Ready, _) => "Up to date",
+            (SearchIndexState.Incomplete, _) => "Some term sets couldn't be read",
+            _ => _storeLoaded ? "Not built yet" : "Connect to a term store to build it",
+        };
+
+        string detail;
+        if (status is null or { State: SearchIndexState.NotStarted })
+        {
+            detail = "Once you connect, every term and its synonyms are read in the background, so searches can match synonyms.";
+        }
+        else if (state == SearchIndexState.Building)
+        {
+            detail = "Searches of the whole term store wait until every term set has been read once. After that, they never wait for the index.";
+        }
+        else
+        {
+            detail = $"{status.TermCount:N0} terms in {status.TermSetCount:N0} term sets.";
+            if (state == SearchIndexState.Updating) detail += " Searches keep using the current index until the update finishes.";
+            if (state != SearchIndexState.Ready && status.OldestRead is { } oldest) detail += $" Oldest data read at {FormatTime(oldest)}.";
+        }
+
+        IndexTip.Subtitle = summary;
+        IndexTipDetail.Text = detail;
+
+        IndexTipProgress.Visibility = working ? Visibility.Visible : Visibility.Collapsed;
+        if (working && status != null)
+        {
+            bool unknown = status.TermSetCount == 0 || (state == SearchIndexState.Updating && status.TermSetsReading == 0);
+            IndexTipProgress.IsIndeterminate = unknown;
+            if (!unknown)
+            {
+                IndexTipProgress.Maximum = status.TermSetCount;
+                IndexTipProgress.Value = state == SearchIndexState.Building
+                    ? status.TermSetsRead
+                    : status.TermSetCount - status.TermSetsReading;
+            }
+        }
+
+        var problems = status?.Problems ?? [];
+        const int shown = 5;
+        IndexTipProblems.Text = string.Join("\n", problems.Take(shown))
+            + (problems.Count > shown ? $"\n…and {problems.Count - shown} more." : "");
+        IndexTipProblems.Visibility = problems.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        // The same refresh as the term tree's Refresh button (F5): the tree and the index together.
+        IndexTip.ActionButtonContent = status != null ? "Refresh term store (F5)" : null;
+
+        ToolTipService.SetToolTip(IndexNavItem, $"Search index\n{summary}");
+        AutomationProperties.SetName(IndexNavItem, $"Search index, {summary}");
+    }
+
+    private static string FormatTime(DateTime time) => time.ToString(time.Date == DateTime.Today ? "t" : "g");
+
+    /// <summary>
+    /// Spins the sync icon while the index is being read. The rotation runs on the composition thread, so it
+    /// stays smooth even while the window is busy. Off when Windows' animation effects are turned off.
+    /// </summary>
+    private async void SetIndexSpinning(bool spin)
+    {
+        _indexSpinWanted = spin &= s_uiSettings.AnimationsEnabled;
+        if (spin == (_indexSpin != null)) return;
+        if (!spin)
+        {
+            _indexSpin!.Stop(); // back to upright
+            _indexSpin = null;
+            return;
+        }
+
+        if (!_syncPivotMeasured)
+        {
+            if (_measuringSyncPivot) return; // that measurement starts the spin
+            _measuringSyncPivot = true;
+            try
+            {
+                await MeasureSyncPivotAsync();
+            }
+            finally
+            {
+                _measuringSyncPivot = false;
+            }
+            if (!_indexSpinWanted || _indexSpin != null) return; // finished, or started, meanwhile
+        }
+
+        var animation = new DoubleAnimation
+        {
+            From = 0,
+            To = 360,
+            Duration = new Duration(TimeSpan.FromSeconds(1.2)),
+            RepeatBehavior = RepeatBehavior.Forever,
+        };
+        Storyboard.SetTarget(animation, IndexIconRotation);
+        Storyboard.SetTargetProperty(animation, nameof(RotateTransform.Angle));
+        _indexSpin = new Storyboard();
+        _indexSpin.Children.Add(animation);
+        _indexSpin.Begin();
+    }
+
+    /// <summary>
+    /// Sets the spin's pivot to the centre of the sync glyph's ink, so it turns in place. The glyph isn't
+    /// centred in its FontIcon's box (the icon font's metrics put it off-centre), and the arrows are symmetric
+    /// about their centre, so the centre of the drawn pixels is the true pivot. Measured from the rendered icon
+    /// (before it turns) rather than worked out from font metrics, so it holds whatever the layout does. When the
+    /// icon isn't on screen (e.g. the pane is hidden), the box's centre is used and it's measured next time.
+    /// </summary>
+    private async Task MeasureSyncPivotAsync()
+    {
+        IndexIconRotation.CenterX = IndexIcon.ActualWidth / 2;
+        IndexIconRotation.CenterY = IndexIcon.ActualHeight / 2;
+        try
+        {
+            var bitmap = new Microsoft.UI.Xaml.Media.Imaging.RenderTargetBitmap();
+            await bitmap.RenderAsync(IndexIcon);
+            int width = bitmap.PixelWidth, height = bitmap.PixelHeight;
+            if (width == 0 || height == 0 || IndexIcon.ActualWidth == 0 || IndexIcon.ActualHeight == 0) return;
+
+            var pixels = System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(
+                await bitmap.GetPixelsAsync());
+            int minX = width, minY = height, maxX = -1, maxY = -1;
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    if (pixels[(y * width + x) * 4 + 3] < 0x40) continue; // BGRA: skip faint antialiasing
+                    minX = Math.Min(minX, x);
+                    maxX = Math.Max(maxX, x);
+                    minY = Math.Min(minY, y);
+                    maxY = Math.Max(maxY, y);
+                }
+            }
+            if (maxX < 0) return; // nothing drawn yet
+
+            // Pixel edges to the icon's own units (the bitmap is at the display's scale).
+            IndexIconRotation.CenterX = (minX + maxX + 1) / 2.0 * IndexIcon.ActualWidth / width;
+            IndexIconRotation.CenterY = (minY + maxY + 1) / 2.0 * IndexIcon.ActualHeight / height;
+            _syncPivotMeasured = true;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Couldn't measure the index icon: {ex.Message}");
+        }
+    }
+
+    private async void IndexTip_ActionButtonClick(TeachingTip sender, object args)
+    {
+        // One refresh for both: reloads the tree (offering to save unsaved changes first) and reads the index
+        // again, as the tree's Refresh button does.
+        IndexTip.IsOpen = false;
+        await RefreshAsync();
     }
 
     // ---- Appearance ----------------------------------------------------------------------------------------
@@ -474,6 +681,7 @@ public sealed partial class MainWindow : Window
         ApplyStatusBadge(ProfileBadge, signedIn);
         AutomationProperties.SetName(ProfileNavItem, signedIn ? "Profile, signed in" : "Profile, not signed in");
         UpdateCommands();
+        UpdateIndexIndicator();
     }
 
     /// <summary>Follows the current profile so the badge updates the moment sign-in state changes.</summary>
@@ -785,7 +993,8 @@ public sealed partial class MainWindow : Window
             foreach (var group in store.Groups) Roots.Add(group);
             _storeLoaded = true;
             App.Settings.SaveProfile(profile); // the signed-in account may have changed
-            App.TermStore.PrepareSynonymSearch(profile); // read synonyms in the background, so searching them is quick
+            // Read the search index (again) in the background; searches use what's already read meanwhile.
+            App.TermStore.RefreshSearchIndex(profile);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -930,6 +1139,7 @@ public sealed partial class MainWindow : Window
         _selected = null;
         Editor.Clear();
         UpdateCommands();
+        UpdateIndexIndicator();
     }
 
     // ---- Create, rename, save, delete ----------------------------------------------------------------------

@@ -33,7 +33,7 @@ public sealed partial class OperationsLogView : UserControl
     private readonly bool _ready;
 
     /// <summary>Whether new entries start expanded (set by Expand all / Collapse all).</summary>
-    private bool _expandByDefault = true;
+    private bool _expandByDefault;
 
     /// <summary>Filters the list when typing in the search box pauses.</summary>
     private readonly DispatcherQueueTimer _searchTimer;
@@ -86,9 +86,9 @@ public sealed partial class OperationsLogView : UserControl
                 var (entries, skipped) = await Task.Run(() => (OperationLog.ReadAll(out int s), s));
 
                 // Keep entries open or closed as they were; new ones follow Expand all / Collapse all.
-                var collapsed = _all.Where(e => e.IsExpanded != _expandByDefault).Select(e => e.Raw).ToHashSet();
+                var toggled = _all.Where(e => e.IsExpanded != _expandByDefault).Select(e => e.Raw).ToHashSet();
                 foreach (var entry in entries)
-                    entry.IsExpanded = collapsed.Contains(entry.Raw) ? !_expandByDefault : _expandByDefault;
+                    entry.IsExpanded = toggled.Contains(entry.Raw) ? !_expandByDefault : _expandByDefault;
 
                 _all = entries;
                 _skipped = skipped;

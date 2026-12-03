@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The small .exe at the top of the release folder:
+
+      SharePointTermStoreManager\
+        SharePointTermStoreManager.exe   <- this launcher
+        app\                             <- the app itself, with all its runtime files
+          SharePointTermStoreManager.exe
+
+    It starts app\SharePointTermStoreManager.exe, and installs updates (which a running app can't do to its own
+    files). It targets .NET Framework 4.7.2, which every supported Windows version (10 1809 and later) includes, so it
+    needs no runtime of its own and stays a few KB.
+  -->
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <!-- The same name as the app's .exe, so the folder holds one obvious thing to run. -->
+    <AssemblyName>SharePointTermStoreManager</AssemblyName>
+    <RootNamespace>SharePointTermStoreManager.Launcher</RootNamespace>
+    <ApplicationIcon>..\SharePointTermStoreManager\Assets\AppIcon.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Platforms>AnyCPU</Platforms>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+
+    <!-- Keep the release folder to the one .exe: no .pdb, no .exe.config. -->
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <GenerateSupportedRuntime>false</GenerateSupportedRuntime>
+    <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
+
+    <Version>1.0.0</Version>
+    <Product>SharePoint Term Store Manager</Product>
+    <AssemblyTitle>SharePoint Term Store Manager</AssemblyTitle>
+    <Description>Starts SharePoint Term Store Manager and installs its updates.</Description>
+  </PropertyGroup>
+
+</Project>

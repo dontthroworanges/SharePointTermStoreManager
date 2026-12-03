@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 using Microsoft.SharePoint.Client;
 using Microsoft.SharePoint.Client.Taxonomy;
 using SharePointTermStoreManager.Models;
@@ -6,6 +8,34 @@ namespace SharePointTermStoreManager.Services;
 
 /// <summary>The default term store of a profile's site, with its term groups.</summary>
 public sealed record TermStoreInfo(Guid Id, string Name, int DefaultLanguage, IReadOnlyList<TermNode> Groups);
+
+/// <summary>What a profile's search index is doing (see <see cref="TermStoreService.GetSearchIndexStatus"/>).</summary>
+public enum SearchIndexState
+{
+    /// <summary>Nothing read yet for this profile.</summary>
+    NotStarted,
+
+    /// <summary>Reading term sets that have never been read; whole-term-store searches wait for them.</summary>
+    Building,
+
+    /// <summary>Reading term sets again; searches use what was read before meanwhile.</summary>
+    Updating,
+
+    /// <summary>Every term set read, and the last read of each succeeded.</summary>
+    Ready,
+
+    /// <summary>Idle, but some reads failed (see <see cref="SearchIndexStatus.Problems"/>).</summary>
+    Incomplete,
+}
+
+/// <summary>
+/// A snapshot of a profile's search index: the term sets a whole-term-store search covers, how many of them
+/// have been read and are being read, the terms they hold, when the oldest data was read (local time), and
+/// what went wrong in the last reads.
+/// </summary>
+public sealed record SearchIndexStatus(
+    SearchIndexState State, int TermSetCount, int TermSetsRead, int TermSetsReading, int TermCount,
+    DateTime? OldestRead, IReadOnlyList<string> Problems);
 
 /// <summary>Thrown when an item changed in SharePoint after it was opened, so saving would overwrite those changes.</summary>
 public sealed class ConcurrentChangeException(string message) : Exception(message);
@@ -24,8 +54,8 @@ public sealed class ConcurrentChangeException(string message) : Exception(messag
 /// </summary>
 public sealed class TermStoreService(AuthService auth)
 {
-    /// <summary>Default language of each profile's term store, by profile ID.</summary>
-    private readonly Dictionary<string, int> _languages = new();
+    /// <summary>Default language of each profile's term store, by profile ID. Search index reads use it from background threads.</summary>
+    private readonly ConcurrentDictionary<string, int> _languages = new();
 
     // ---- Reading -------------------------------------------------------------------------------------------
 
@@ -522,7 +552,10 @@ public sealed class TermStoreService(AuthService auth)
         store.CommitAll();
         ctx.Load(created, c => c.Name); // as SharePoint stored it
         await ctx.ExecuteQueryAsync();
-        ForgetSynonyms(profile);
+        // A new term group is empty, so only new term sets and terms change the search index.
+        if (kind == TermNodeKind.TermSet) Reindex(profile, termSetsChanged: true);
+        else if (kind == TermNodeKind.Term)
+            Reindex(profile, termSetIds: [parent!.TermSet?.Id], termIds: parent.Kind == TermNodeKind.Term ? [parent.Id] : null);
 
         return new TermNode
         {
@@ -597,7 +630,22 @@ public sealed class TermStoreService(AuthService auth)
 
         store.CommitAll();
         await ctx.ExecuteQueryAsync();
-        ForgetSynonyms(profile);
+
+        // The search index only holds names and synonyms (a group's or term set's name is in its terms' paths),
+        // so other edits leave it as it is.
+        bool renamed = edited.Name != original.Name;
+        switch (node.Kind)
+        {
+            case TermNodeKind.Group when renamed:
+                Reindex(profile, groupId: node.Id);
+                break;
+            case TermNodeKind.TermSet when renamed:
+                Reindex(profile, termSetIds: [node.Id]);
+                break;
+            case TermNodeKind.Term when renamed || !edited.Synonyms.SequenceEqual(original.Synonyms):
+                Reindex(profile, termSetIds: [node.TermSet?.Id], termIds: [node.Id]);
+                break;
+        }
     }
 
     /// <summary>
@@ -632,7 +680,10 @@ public sealed class TermStoreService(AuthService auth)
 
         store.CommitAll();
         await ctx.ExecuteQueryAsync();
-        ForgetSynonyms(profile);
+
+        // Only an empty term group can be deleted, so that leaves the search index as it is.
+        if (node.Kind == TermNodeKind.TermSet) Reindex(profile, removedTermSetId: node.Id);
+        else if (node.Kind == TermNodeKind.Term) Reindex(profile, termSetIds: [node.TermSet?.Id], termIds: [node.Id]);
     }
 
     private static void EnsureUnchanged(TermNode node, NodeDetails original, DateTime lastModified)
@@ -718,56 +769,68 @@ public sealed class TermStoreService(AuthService auth)
     /// synonyms too fails with "labelMatchInformation.DefaultLabelOnly"), and a term set's search rejects "starts
     /// with" altogether, with the same error. So:
     /// <list type="bullet">
-    /// <item>In one term set, names and synonyms are both matched in the term index this app reads per term set
-    /// (see <see cref="GetTermIndex"/>).</item>
+    /// <item>In one term set, names and synonyms are both matched in the search index (see "Search index" below).</item>
     /// <item>In the whole term store, names come from SharePoint's search, always current, and synonyms from the
-    /// term index of every term set.</item>
+    /// search index.</item>
     /// </list>
+    /// Matching and sorting run on a background thread, so a large term store doesn't hold up the window.
     /// </summary>
     public async Task<IReadOnlyList<ItemRef>> SearchTermsAsync(
         ConnectionProfile profile, string text, Guid? termSetId, int maxResults = 100, CancellationToken ct = default)
     {
-        IEnumerable<ItemRef> results;
         if (termSetId is { } id)
         {
-            var index = await GetTermIndex(profile, id).WaitAsync(ct);
-            results = MatchIndex(index, text, matchNames: true);
+            var termSetIndex = await GetIndexesAsync(profile, id, ct);
+            return await Task.Run(() => Rank(MatchIndex(termSetIndex, text, matchNames: true), maxResults), ct);
         }
-        else
+
+        // SharePoint's name search starts first, from the caller's thread, since it may have to show sign-in.
+        var namesTask = SearchStoreNamesAsync(profile, text, maxResults, ct);
+        var indexTask = GetIndexesAsync(profile, null, ct);
+        await Task.WhenAll(namesTask, indexTask);
+        ct.ThrowIfCancellationRequested();
+
+        var byName = namesTask.Result;
+        var storeIndex = indexTask.Result;
+        return await Task.Run(() =>
         {
-            var namesTask = SearchStoreNamesAsync(profile, text, maxResults, ct);
-            var synonymsTask = SearchStoreSynonymsAsync(profile, text, ct);
-            await Task.WhenAll(namesTask, synonymsTask);
-            ct.ThrowIfCancellationRequested();
-
-            var byName = namesTask.Result;
             var found = byName.Select(r => (r.Id, r.TermSetId)).ToHashSet();
-            results = byName.Concat(synonymsTask.Result.Where(r => found.Add((r.Id, r.TermSetId))));
-        }
+            var bySynonym = MatchIndex(storeIndex, text, matchNames: false).Where(r => found.Add((r.Id, r.TermSetId)));
+            return Rank(byName.Concat(bySynonym), maxResults);
+        }, ct);
+    }
 
-        return results
+    private static List<ItemRef> Rank(IEnumerable<ItemRef> results, int maxResults) =>
+        results
             .OrderBy(r => r.MatchedSynonym ?? r.Name, StringComparer.CurrentCultureIgnoreCase)
             .ThenBy(r => r.Path, StringComparer.CurrentCultureIgnoreCase)
             .Take(maxResults)
             .ToList();
-    }
 
     /// <summary>
-    /// The terms in an index whose synonym (or, with <paramref name="matchNames"/>, name) starts with
+    /// The terms in the indexes whose synonym (or, with <paramref name="matchNames"/>, name) starts with
     /// <paramref name="text"/>. A name match wins over a synonym match, so the synonym is only shown when it's
-    /// why the term was found.
+    /// why the term was found. Ordinal comparison: it runs over every label in the term store on each search, and
+    /// culture-aware comparison is many times slower.
     /// </summary>
-    private static IEnumerable<ItemRef> MatchIndex(IEnumerable<TermIndexEntry> index, string text, bool matchNames)
+    private static IEnumerable<ItemRef> MatchIndex(IEnumerable<IReadOnlyList<TermIndexEntry>> indexes, string text, bool matchNames)
     {
-        foreach (var entry in index)
+        foreach (var index in indexes)
         {
-            if (matchNames && entry.Term.Name.StartsWith(text, StringComparison.CurrentCultureIgnoreCase))
+            foreach (var entry in index)
             {
-                yield return entry.Term;
-                continue;
+                if (matchNames && entry.Term.Name.StartsWith(text, StringComparison.OrdinalIgnoreCase))
+                {
+                    yield return entry.Term;
+                    continue;
+                }
+                foreach (var synonym in entry.Synonyms)
+                {
+                    if (!synonym.StartsWith(text, StringComparison.OrdinalIgnoreCase)) continue;
+                    yield return entry.Term with { MatchedSynonym = synonym };
+                    break;
+                }
             }
-            var synonym = entry.Synonyms.FirstOrDefault(s => s.StartsWith(text, StringComparison.CurrentCultureIgnoreCase));
-            if (synonym != null) yield return entry.Term with { MatchedSynonym = synonym };
         }
     }
 
@@ -797,71 +860,261 @@ public sealed class TermStoreService(AuthService auth)
         return terms.AsEnumerable().Select(TermRef).ToList();
     }
 
-    /// <summary>
-    /// Terms with a synonym (a label other than the name, in the term store's default language) starting with
-    /// <paramref name="text"/>, from the term index of every term set outside the system groups (which hold
-    /// keywords and hashtags, not managed terms).
-    /// </summary>
-    private async Task<IReadOnlyList<ItemRef>> SearchStoreSynonymsAsync(ConnectionProfile profile, string text, CancellationToken ct)
-    {
-        var termSetIds = await GetSearchableTermSets(profile).WaitAsync(ct);
-        var indexes = await Task.WhenAll(termSetIds.Select(t => GetTermIndex(profile, t))).WaitAsync(ct);
-        return MatchIndex(indexes.SelectMany(i => i), text, matchNames: false).ToList();
-    }
-
-    // ---- Term index ----------------------------------------------------------------------------------------
+    // ---- Search index --------------------------------------------------------------------------------------
+    //
+    // SharePoint can't search synonyms by "starts with", so the app keeps its own index: every term in every
+    // term set outside the system groups (which hold keywords and hashtags), with its name and synonyms, read one
+    // term set per request (TermSet.GetAllTerms). So that searching never feels stuck:
+    //  - Reads run on background threads, and so does matching.
+    //  - A search only waits for term sets that have never been read. Anything read before is used as it is,
+    //    even while it's being read again; the new read replaces it once it's complete.
+    //  - After a change made in this app, only the term sets the change affects are read again.
+    //  - Connecting or refreshing the term store reads everything again in the background, and so does a search
+    //    that finds data older than SearchIndexLifetime, to pick up changes made outside this app.
 
     /// <summary>A term and its synonyms, for searching names and synonyms by "starts with".</summary>
     private sealed record TermIndexEntry(ItemRef Term, string[] Synonyms);
 
+    /// <summary>One read of a term set: its terms, their IDs (to find the term sets a change affects) and its group.</summary>
+    private sealed record TermSetData(string Name, Guid GroupId, IReadOnlyList<TermIndexEntry> Entries, HashSet<Guid> TermIds);
+
+    /// <summary>A term set in the index. Only changed under <see cref="_indexLock"/>.</summary>
+    private sealed class TermSetIndex
+    {
+        /// <summary>The term set's name, from the list of term sets, for status messages before it's been read.</summary>
+        public string Name = "";
+
+        /// <summary>The last complete read; null until the first one.</summary>
+        public TermSetData? Data;
+
+        /// <summary>When the read that gave <see cref="Data"/> started (UTC).</summary>
+        public DateTime ReadAt;
+
+        /// <summary>The read in progress, if any. It never fails: a failure is recorded in <see cref="Error"/>.</summary>
+        public Task? Reading;
+
+        /// <summary>A change came in while <see cref="Reading"/>, so read again once it's done.</summary>
+        public bool ReadAgain;
+
+        /// <summary>Why the last read failed; null once a read succeeds.</summary>
+        public Exception? Error;
+    }
+
+    /// <summary>A profile's index. Only changed under <see cref="_indexLock"/>.</summary>
+    private sealed class ProfileIndex(string siteUrl)
+    {
+        /// <summary>The site the index was read from: editing a profile can point it at another site.</summary>
+        public readonly string SiteUrl = siteUrl;
+
+        /// <summary>Every term set read for this profile, by ID.</summary>
+        public readonly Dictionary<Guid, TermSetIndex> TermSets = new();
+
+        /// <summary>The term sets a whole-term-store search covers (outside system groups); null until first read.</summary>
+        public IReadOnlyList<Guid>? TermSetIds;
+        public DateTime TermSetIdsReadAt;
+        public Task? ReadingTermSetIds;
+        public bool ReadTermSetIdsAgain;
+        public Exception? TermSetIdsError;
+    }
+
     /// <summary>
-    /// How long an index is used before it's read again, to pick up changes made outside this app. Changes made
-    /// in this app clear it straight away (<see cref="ForgetSynonyms"/>).
+    /// How old indexed data can get before a search reads it again (in the background), to pick up changes made
+    /// outside this app. Changes made in this app are read again straight away.
     /// </summary>
-    private static readonly TimeSpan SynonymIndexLifetime = TimeSpan.FromMinutes(10);
+    public static readonly TimeSpan SearchIndexLifetime = TimeSpan.FromMinutes(10);
 
     private readonly object _indexLock = new();
 
-    /// <summary>By profile ID, then term set ID: the term set's term index (being read, or read at the time).</summary>
-    private readonly Dictionary<string, Dictionary<Guid, (Task<IReadOnlyList<TermIndexEntry>> Task, DateTime Read)>> _synonymIndexes = new();
+    /// <summary>By profile ID.</summary>
+    private readonly Dictionary<string, ProfileIndex> _indexes = new();
 
-    /// <summary>By profile ID: the term sets a whole-term-store synonym search looks in.</summary>
-    private readonly Dictionary<string, (Task<IReadOnlyList<Guid>> Task, DateTime Read)> _searchableTermSets = new();
-
-    /// <summary>Limits how many term sets are read at once, so a first whole-store search doesn't flood SharePoint.</summary>
+    /// <summary>Limits how many term sets are read at once, so building the index doesn't flood SharePoint.</summary>
     private readonly SemaphoreSlim _indexReads = new(4);
 
-    /// <summary>A cached task is reused while it's young enough and hasn't failed.</summary>
-    private static bool IsFresh(Task task, DateTime read) =>
-        !task.IsFaulted && !task.IsCanceled && DateTime.UtcNow - read < SynonymIndexLifetime;
+    /// <summary>
+    /// Raised with the profile's ID when its search index starts or finishes reading something. Raised on
+    /// background threads; <see cref="GetSearchIndexStatus"/> gives the details.
+    /// </summary>
+    public event EventHandler<string>? SearchIndexChanged;
+
+    private void RaiseSearchIndexChanged(ConnectionProfile profile) => SearchIndexChanged?.Invoke(this, profile.Id);
+
+    private static bool IsOld(DateTime readAt) => DateTime.UtcNow - readAt >= SearchIndexLifetime;
+
+    /// <summary>The profile's index, started afresh when there's none yet or it was read from another site.</summary>
+    private ProfileIndex GetIndex(ConnectionProfile profile)
+    {
+        if (!_indexes.TryGetValue(profile.Id, out var index)
+            || !string.Equals(index.SiteUrl, profile.SiteUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            _indexes[profile.Id] = index = new ProfileIndex(profile.SiteUrl);
+        }
+        return index;
+    }
+
+    private static TermSetIndex GetTermSet(ProfileIndex index, Guid termSetId)
+    {
+        if (!index.TermSets.TryGetValue(termSetId, out var termSet)) index.TermSets[termSetId] = termSet = new TermSetIndex();
+        return termSet;
+    }
 
     /// <summary>
-    /// Every term in a term set, with its synonyms. Read once (all levels in one request,
-    /// <see cref="TermSet.GetAllTerms"/>) and shared by searches until it expires or is forgotten. Reads aren't
-    /// cancelled by the search that started them, since the next search wants the same index.
+    /// The index of one term set, or (<paramref name="termSetId"/> null) of every term set a whole-term-store
+    /// search covers. Only waits for term sets that have never been read; old data is read again in the background
+    /// and used meanwhile. Fails only when none of the term sets could be read.
     /// </summary>
-    private Task<IReadOnlyList<TermIndexEntry>> GetTermIndex(ConnectionProfile profile, Guid termSetId)
+    private async Task<IReadOnlyList<IReadOnlyList<TermIndexEntry>>> GetIndexesAsync(
+        ConnectionProfile profile, Guid? termSetId, CancellationToken ct)
+    {
+        // Background reads can't show sign-in. When this search has to wait for a first read, make sure of the
+        // sign-in here, on the caller's thread, so an expired sign-in prompts rather than failing the reads.
+        if (NeedsFirstRead(profile, termSetId)) await auth.GetAccessTokenAsync(profile, allowInteractive: true, ct: ct);
+
+        bool started = false;
+        IReadOnlyList<Guid> ids;
+        if (termSetId is { } id)
+        {
+            ids = [id];
+        }
+        else
+        {
+            Task? listRead;
+            lock (_indexLock)
+            {
+                var index = GetIndex(profile);
+                if (index.ReadingTermSetIds == null && (index.TermSetIds == null || IsOld(index.TermSetIdsReadAt)))
+                    started |= StartTermSetIdsRead(profile, index);
+                listRead = index.TermSetIds == null ? index.ReadingTermSetIds : null;
+            }
+            if (started) RaiseSearchIndexChanged(profile);
+            if (listRead != null) await listRead.WaitAsync(ct);
+
+            lock (_indexLock)
+            {
+                var index = GetIndex(profile);
+                if (index.TermSetIds == null)
+                {
+                    ExceptionDispatchInfo.Throw(index.TermSetIdsError
+                        ?? new InvalidOperationException("The term store's list of term sets couldn't be read."));
+                }
+                ids = index.TermSetIds;
+            }
+        }
+
+        var firstReads = new List<Task>();
+        started = false;
+        lock (_indexLock)
+        {
+            var index = GetIndex(profile);
+            foreach (var tsId in ids)
+            {
+                var termSet = GetTermSet(index, tsId);
+                if (termSet.Reading == null && (termSet.Data == null || IsOld(termSet.ReadAt)))
+                    started |= StartRead(profile, tsId, termSet);
+                if (termSet.Data == null && termSet.Reading != null) firstReads.Add(termSet.Reading);
+            }
+        }
+        if (started) RaiseSearchIndexChanged(profile);
+        if (firstReads.Count > 0) await Task.WhenAll(firstReads).WaitAsync(ct);
+
+        var result = new List<IReadOnlyList<TermIndexEntry>>(ids.Count);
+        Exception? failure = null;
+        lock (_indexLock)
+        {
+            var index = GetIndex(profile);
+            foreach (var tsId in ids)
+            {
+                if (!index.TermSets.TryGetValue(tsId, out var termSet)) continue; // removed meanwhile
+                if (termSet.Data != null) result.Add(termSet.Data.Entries);
+                else failure ??= termSet.Error;
+            }
+        }
+        // A term set that can't be read is left out (the index status reports it), unless nothing could be read.
+        if (failure != null && result.Count == 0) ExceptionDispatchInfo.Throw(failure);
+        return result;
+    }
+
+    /// <summary>True when searching would have to wait for a term set (or the list of term sets) never read before.</summary>
+    private bool NeedsFirstRead(ConnectionProfile profile, Guid? termSetId)
     {
         lock (_indexLock)
         {
-            if (!_synonymIndexes.TryGetValue(profile.Id, out var byTermSet))
-                _synonymIndexes[profile.Id] = byTermSet = new();
-            if (byTermSet.TryGetValue(termSetId, out var cached) && IsFresh(cached.Task, cached.Read)) return cached.Task;
-
-            var task = ReadTermIndexAsync(profile, termSetId);
-            byTermSet[termSetId] = (task, DateTime.UtcNow);
-            return task;
+            if (!_indexes.TryGetValue(profile.Id, out var index)
+                || !string.Equals(index.SiteUrl, profile.SiteUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            bool Unread(Guid id) => !index.TermSets.TryGetValue(id, out var termSet) || termSet.Data == null;
+            if (termSetId is { } single) return Unread(single);
+            return index.TermSetIds == null || index.TermSetIds.Any(Unread);
         }
     }
 
-    private async Task<IReadOnlyList<TermIndexEntry>> ReadTermIndexAsync(ConnectionProfile profile, Guid termSetId)
+    /// <summary>
+    /// Starts reading a term set in the background; if it's being read already, it's read again after that read
+    /// (whose data may predate a change). True when a read started. Call under <see cref="_indexLock"/>.
+    /// </summary>
+    private bool StartRead(ConnectionProfile profile, Guid termSetId, TermSetIndex termSet)
     {
-        await _indexReads.WaitAsync();
+        if (termSet.Reading != null)
+        {
+            termSet.ReadAgain = true;
+            return false;
+        }
+        // Task.Run: off the caller's (often the UI) thread, so neither the request nor building the entries
+        // holds up the window. The task can't finish before Reading is set, since it needs the lock held here.
+        termSet.Reading = Task.Run(() => ReadTermSetLoopAsync(profile, termSetId, termSet));
+        return true;
+    }
+
+    private async Task ReadTermSetLoopAsync(ConnectionProfile profile, Guid termSetId, TermSetIndex termSet)
+    {
+        while (true)
+        {
+            var started = DateTime.UtcNow;
+            TermSetData? data = null;
+            Exception? error = null;
+            try
+            {
+                data = await ReadTermSetAsync(profile, termSetId).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+
+            bool again;
+            lock (_indexLock)
+            {
+                if (data != null)
+                {
+                    termSet.Data = data;
+                    termSet.Name = data.Name;
+                    termSet.ReadAt = started;
+                    termSet.Error = null;
+                }
+                else
+                {
+                    termSet.Error = error; // keep the last good data for searching
+                }
+                again = termSet.ReadAgain;
+                termSet.ReadAgain = false;
+                if (!again) termSet.Reading = null;
+            }
+            RaiseSearchIndexChanged(profile);
+            if (!again) return;
+        }
+    }
+
+    /// <summary>Every term in a term set, with its synonyms, in one request (all levels, <see cref="TermSet.GetAllTerms"/>).</summary>
+    private async Task<TermSetData> ReadTermSetAsync(ConnectionProfile profile, Guid termSetId)
+    {
+        await _indexReads.WaitAsync().ConfigureAwait(false);
         try
         {
-            using var ctx = await CreateContextAsync(profile, CancellationToken.None);
+            using var ctx = await CreateContextAsync(profile, CancellationToken.None, allowInteractive: false).ConfigureAwait(false);
             var store = GetStore(ctx);
-            int lcid = await GetLanguageAsync(profile, ctx, store);
+            int lcid = await GetLanguageAsync(profile, ctx, store).ConfigureAwait(false);
             var termSet = store.GetTermSet(termSetId);
             ctx.Load(termSet, t => t.Id, t => t.Name, t => t.Group.Id, t => t.Group.Name);
             var terms = termSet.GetAllTerms();
@@ -869,9 +1122,10 @@ public sealed class TermStoreService(AuthService auth)
                 t => t.Id, t => t.Name, t => t.PathOfTerm,
                 t => t.IsDeprecated, t => t.IsReused, t => t.IsPinned, t => t.IsSourceTerm, t => t.TermsCount,
                 t => t.Labels.Include(l => l.Value, l => l.Language, l => l.IsDefaultForLanguage)));
-            await ctx.ExecuteQueryAsync();
+            await ctx.ExecuteQueryAsync().ConfigureAwait(false);
 
             var entries = new List<TermIndexEntry>();
+            var termIds = new HashSet<Guid>();
             foreach (var term in terms)
             {
                 var synonyms = term.Labels
@@ -880,8 +1134,9 @@ public sealed class TermStoreService(AuthService auth)
                     .ToArray();
                 entries.Add(new TermIndexEntry(
                     TermRef(term, termSet.Id, termSet.Name, termSet.Group.Id, termSet.Group.Name), synonyms));
+                termIds.Add(term.Id);
             }
-            return entries;
+            return new TermSetData(termSet.Name, termSet.Group.Id, entries, termIds);
         }
         finally
         {
@@ -889,64 +1144,162 @@ public sealed class TermStoreService(AuthService auth)
         }
     }
 
-    /// <summary>The term sets outside system groups, which a whole-term-store synonym search looks in.</summary>
-    private Task<IReadOnlyList<Guid>> GetSearchableTermSets(ConnectionProfile profile)
+    /// <summary>Starts reading the list of term sets in the background, as <see cref="StartRead"/> does for a term set.</summary>
+    private bool StartTermSetIdsRead(ConnectionProfile profile, ProfileIndex index)
     {
-        lock (_indexLock)
+        if (index.ReadingTermSetIds != null)
         {
-            if (_searchableTermSets.TryGetValue(profile.Id, out var cached) && IsFresh(cached.Task, cached.Read)) return cached.Task;
-            var task = ReadSearchableTermSetsAsync(profile);
-            _searchableTermSets[profile.Id] = (task, DateTime.UtcNow);
-            return task;
+            index.ReadTermSetIdsAgain = true;
+            return false;
+        }
+        index.ReadingTermSetIds = Task.Run(() => ReadTermSetIdsLoopAsync(profile, index));
+        return true;
+    }
+
+    private async Task ReadTermSetIdsLoopAsync(ConnectionProfile profile, ProfileIndex index)
+    {
+        while (true)
+        {
+            var started = DateTime.UtcNow;
+            IReadOnlyList<(Guid Id, string Name)>? termSets = null;
+            Exception? error = null;
+            try
+            {
+                termSets = await ReadSearchableTermSetsAsync(profile).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+
+            bool again;
+            lock (_indexLock)
+            {
+                if (termSets != null)
+                {
+                    index.TermSetIds = termSets.Select(t => t.Id).ToList();
+                    index.TermSetIdsReadAt = started;
+                    index.TermSetIdsError = null;
+
+                    // Forget term sets that are gone, and start on new ones (and any whose first read failed).
+                    var listed = index.TermSetIds.ToHashSet();
+                    foreach (var gone in index.TermSets.Keys.Where(k => !listed.Contains(k)).ToList()) index.TermSets.Remove(gone);
+                    foreach (var (id, name) in termSets)
+                    {
+                        var termSet = GetTermSet(index, id);
+                        termSet.Name = name;
+                        if (termSet.Data == null && termSet.Reading == null) StartRead(profile, id, termSet);
+                    }
+                }
+                else
+                {
+                    index.TermSetIdsError = error;
+                }
+                again = index.ReadTermSetIdsAgain;
+                index.ReadTermSetIdsAgain = false;
+                if (!again) index.ReadingTermSetIds = null;
+            }
+            RaiseSearchIndexChanged(profile);
+            if (!again) return;
         }
     }
 
-    private async Task<IReadOnlyList<Guid>> ReadSearchableTermSetsAsync(ConnectionProfile profile)
+    /// <summary>The term sets outside system groups, which a whole-term-store synonym search looks in.</summary>
+    private async Task<IReadOnlyList<(Guid Id, string Name)>> ReadSearchableTermSetsAsync(ConnectionProfile profile)
     {
-        using var ctx = await CreateContextAsync(profile, CancellationToken.None);
+        using var ctx = await CreateContextAsync(profile, CancellationToken.None, allowInteractive: false).ConfigureAwait(false);
         var groups = GetStore(ctx).Groups;
-        ctx.Load(groups, c => c.Include(g => g.IsSystemGroup, g => g.TermSets.Include(t => t.Id)));
-        await ctx.ExecuteQueryAsync();
+        ctx.Load(groups, c => c.Include(g => g.IsSystemGroup, g => g.TermSets.Include(t => t.Id, t => t.Name)));
+        await ctx.ExecuteQueryAsync().ConfigureAwait(false);
         return groups.AsEnumerable()
             .Where(g => !g.IsSystemGroup)
-            .SelectMany(g => g.TermSets.AsEnumerable().Select(t => t.Id))
+            .SelectMany(g => g.TermSets.AsEnumerable().Select(t => (t.Id, t.Name)))
             .ToList();
     }
 
     /// <summary>
-    /// Reads the term index of every searchable term set in the background, after forgetting any already read
-    /// (so loading or refreshing the term store also picks up changes made outside this app). Failures are left
-    /// for the next search to retry and report.
+    /// Reads the whole search index again in the background: on connecting to or refreshing the term store (to
+    /// pick up changes made outside this app), or when asked from the index's status. Searches keep using what
+    /// was read before until each term set's new read is complete.
     /// </summary>
-    public void PrepareSynonymSearch(ConnectionProfile profile)
-    {
-        ForgetSynonyms(profile);
-        _ = WarmAsync();
-
-        async Task WarmAsync()
-        {
-            try
-            {
-                var termSetIds = await GetSearchableTermSets(profile);
-                await Task.WhenAll(termSetIds.Select(t => GetTermIndex(profile, t)));
-            }
-            catch
-            {
-                // A failed read isn't cached (IsFresh), so the next search tries again and shows the error.
-            }
-        }
-    }
-
-    /// <summary>
-    /// Forgets a profile's term indexes after a change, so the next search reads them again. All of them, not
-    /// just the changed term set's: a reused term's synonyms show in every term set it's reused in.
-    /// </summary>
-    private void ForgetSynonyms(ConnectionProfile profile)
+    public void RefreshSearchIndex(ConnectionProfile profile)
     {
         lock (_indexLock)
         {
-            _synonymIndexes.Remove(profile.Id);
-            _searchableTermSets.Remove(profile.Id);
+            var index = GetIndex(profile);
+            StartTermSetIdsRead(profile, index);
+            foreach (var (id, termSet) in index.TermSets) StartRead(profile, id, termSet);
+        }
+        RaiseSearchIndexChanged(profile);
+    }
+
+    /// <summary>
+    /// After a change made in this app, reads again (in the background) the term sets it affects: those in
+    /// <paramref name="termSetIds"/>; those holding any of <paramref name="termIds"/> (a reused term is in several
+    /// term sets and shares its labels and flags); and those in <paramref name="groupId"/> (a group's name is
+    /// part of its terms' paths). <paramref name="removedTermSetId"/> leaves the index at once.
+    /// <paramref name="termSetsChanged"/> reads the list of term sets again, for one added.
+    /// </summary>
+    private void Reindex(
+        ConnectionProfile profile, Guid?[]? termSetIds = null, Guid[]? termIds = null, Guid? groupId = null,
+        Guid? removedTermSetId = null, bool termSetsChanged = false)
+    {
+        lock (_indexLock)
+        {
+            if (!_indexes.TryGetValue(profile.Id, out var index)) return; // nothing read yet
+
+            if (removedTermSetId is { } removed)
+            {
+                index.TermSets.Remove(removed);
+                index.TermSetIds = index.TermSetIds?.Where(id => id != removed).ToList();
+            }
+
+            foreach (var (id, termSet) in index.TermSets)
+            {
+                bool affected = (termSetIds != null && termSetIds.Contains(id))
+                    || (groupId is { } group && termSet.Data?.GroupId == group)
+                    || (termIds != null && termSet.Data != null && termIds.Any(termSet.Data.TermIds.Contains));
+                if (affected) StartRead(profile, id, termSet);
+            }
+            if (termSetsChanged) StartTermSetIdsRead(profile, index);
+        }
+        RaiseSearchIndexChanged(profile);
+    }
+
+    /// <summary>The term set a term set or term reference is in.</summary>
+    private static Guid? TermSetOf(ItemRef item) => item.Kind == TermNodeKind.TermSet ? item.Id : item.TermSetId;
+
+    /// <summary>What the profile's search index holds and is doing, for its status indicator.</summary>
+    public SearchIndexStatus GetSearchIndexStatus(ConnectionProfile profile)
+    {
+        lock (_indexLock)
+        {
+            if (!_indexes.TryGetValue(profile.Id, out var index)
+                || !string.Equals(index.SiteUrl, profile.SiteUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                return new SearchIndexStatus(SearchIndexState.NotStarted, 0, 0, 0, 0, null, []);
+            }
+
+            var listed = (index.TermSetIds ?? [])
+                .Select(id => index.TermSets.GetValueOrDefault(id))
+                .OfType<TermSetIndex>()
+                .ToList();
+            int read = listed.Count(t => t.Data != null);
+            int reading = listed.Count(t => t.Reading != null);
+            int terms = listed.Sum(t => t.Data?.Entries.Count ?? 0);
+            var oldest = listed.Where(t => t.Data != null).Select(t => (DateTime?)t.ReadAt).Min();
+
+            var problems = new List<string>();
+            if (index.TermSetIdsError is { } listError) problems.Add($"List of term sets: {listError.Message}");
+            foreach (var termSet in listed.Where(t => t.Error != null))
+                problems.Add($"{(termSet.Name.Length > 0 ? termSet.Name : "A term set")}: {termSet.Error!.Message}");
+
+            bool busy = index.ReadingTermSetIds != null || reading > 0;
+            var state = busy
+                ? index.TermSetIds == null || read < listed.Count ? SearchIndexState.Building : SearchIndexState.Updating
+                : index.TermSetIds == null || problems.Count > 0 ? SearchIndexState.Incomplete : SearchIndexState.Ready;
+
+            return new SearchIndexStatus(state, listed.Count, read, reading, terms, oldest?.ToLocalTime(), problems);
         }
     }
 
@@ -1064,7 +1417,7 @@ public sealed class TermStoreService(AuthService auth)
         store.CommitAll();
         ctx.Load(t, x => x.IsDeprecated);
         await ctx.ExecuteQueryAsync();
-        ForgetSynonyms(profile);
+        Reindex(profile, termSetIds: [term.TermSetId], termIds: [term.Id]);
         return t.IsDeprecated;
     }
 
@@ -1097,7 +1450,7 @@ public sealed class TermStoreService(AuthService auth)
         from.Merge(into);
         store.CommitAll();
         await ctx.ExecuteQueryAsync();
-        ForgetSynonyms(profile);
+        Reindex(profile, termSetIds: [source.TermSetId, target.TermSetId], termIds: [source.Id, target.Id]);
     }
 
     /// <summary>Moves a term (with everything below it) into a term set or under another term.</summary>
@@ -1129,7 +1482,7 @@ public sealed class TermStoreService(AuthService auth)
         t.Move(destination);
         store.CommitAll();
         await ctx.ExecuteQueryAsync();
-        ForgetSynonyms(profile);
+        Reindex(profile, termSetIds: [term.TermSetId, TermSetOf(newParent)], termIds: [term.Id]);
     }
 
     /// <summary>Moves a term set, with all its terms, to another term group.</summary>
@@ -1141,7 +1494,7 @@ public sealed class TermStoreService(AuthService auth)
         store.GetTermSet(termSet.Id).Move(store.GetGroup(group.Id));
         store.CommitAll();
         await ctx.ExecuteQueryAsync();
-        ForgetSynonyms(profile);
+        Reindex(profile, termSetIds: [termSet.Id]); // its group's name is in its terms' paths
     }
 
     /// <summary>
@@ -1158,7 +1511,7 @@ public sealed class TermStoreService(AuthService auth)
         ctx.Load(copy, t => t.Id, t => t.Name, t => t.Description, t => t.IsDeprecated, t => t.IsReused,
             t => t.IsPinned, t => t.IsSourceTerm, t => t.TermsCount);
         await ctx.ExecuteQueryAsync();
-        ForgetSynonyms(profile);
+        Reindex(profile, termSetIds: [term.TermSetId]);
 
         return new TermNode
         {
@@ -1199,7 +1552,7 @@ public sealed class TermStoreService(AuthService auth)
         else target.ReuseTerm(term, includeChildren);
         store.CommitAll();
         await ctx.ExecuteQueryAsync();
-        ForgetSynonyms(profile);
+        Reindex(profile, termSetIds: [TermSetOf(destination)], termIds: [source.Id]);
     }
 
     // ---- Plumbing ------------------------------------------------------------------------------------------
@@ -1226,9 +1579,13 @@ public sealed class TermStoreService(AuthService auth)
     private static TermStore GetStore(ClientContext ctx) =>
         TaxonomySession.GetTaxonomySession(ctx).GetDefaultSiteCollectionTermStore();
 
-    private async Task<ClientContext> CreateContextAsync(ConnectionProfile profile, CancellationToken ct)
+    /// <summary>
+    /// A context for one operation. <paramref name="allowInteractive"/> false for background work, which can't
+    /// show sign-in (it fails with <see cref="SignInRequiredException"/> instead).
+    /// </summary>
+    private async Task<ClientContext> CreateContextAsync(ConnectionProfile profile, CancellationToken ct, bool allowInteractive = true)
     {
-        var token = await auth.GetAccessTokenAsync(profile, allowInteractive: true, ct: ct);
+        var token = await auth.GetAccessTokenAsync(profile, allowInteractive, ct: ct);
         var ctx = new ClientContext(profile.SiteUrl);
         ctx.ExecutingWebRequest += (_, e) => e.WebRequestExecutor.RequestHeaders["Authorization"] = "Bearer " + token;
         return ctx;

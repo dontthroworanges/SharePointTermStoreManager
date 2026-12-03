@@ -1,7 +1,9 @@
 # CI/CD for SharePoint Term Store Manager.
 #
-#   Push to main / open a pull request  ->  build the single-file .exe and keep it as a downloadable artifact (CI)
-#   Push a tag like v1.3.0              ->  the same build, then a GitHub release with the .exe attached (CD)
+#   Push to main / open a pull request  ->  build the release .zip and keep it as a downloadable artifact (CI)
+#   Push a tag like v1.3.0              ->  the same build, then a GitHub release with the .zip attached (CD)
+#
+# The .zip holds the launcher (SharePointTermStoreManager.exe) with the app in app\ beside it; see build/publish.ps1.
 #
 # The app's update checker reads the latest release, so publishing a release here is what ships an update to users.
 
@@ -26,6 +28,8 @@ permissions:
 env:
   PROJECT: SharePointTermStoreManager/SharePointTermStoreManager.csproj
   ARTIFACT: SharePointTermStoreManager-win-x64
+  # The in-app updater picks the release asset whose name ends in the architecture ("-win-x64.zip"): keep this name.
+  ZIP: SharePointTermStoreManager-win-x64.zip
 
 jobs:
   build:
@@ -54,21 +58,19 @@ jobs:
           }
           Write-Output "Tag $tag matches version $version."
 
-      # Same command as the VS Code "publish" task and the README.
-      - name: Publish the single-file .exe
-        run: >
-          dotnet publish ${{ env.PROJECT }}
-          -c Release -r win-x64 --self-contained true
-          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true
-          -o publish/win-x64
+      # Same script as the VS Code "publish" task and the README.
+      - name: Publish the release folder and .zip
+        shell: pwsh
+        run: ./build/publish.ps1 -Runtime win-x64 -Zip
 
-      - name: Upload the .exe as a build artifact
+      - name: Upload the .zip as a build artifact
         uses: actions/upload-artifact@v5
         with:
           name: ${{ env.ARTIFACT }}
-          path: publish/win-x64/SharePointTermStoreManager.exe
+          path: publish/${{ env.ZIP }}
           if-no-files-found: error
           retention-days: 14
+          compression-level: 0 # already compressed
 
   release:
     needs: build
@@ -77,13 +79,11 @@ jobs:
     permissions:
       contents: write # needed to create the release
     steps:
-      - name: Download the .exe from the build job
+      - name: Download the .zip from the build job
         uses: actions/download-artifact@v5
         with:
           name: ${{ env.ARTIFACT }}
 
-      # The asset keeps the name SharePointTermStoreManager.exe: an update saves the new .exe under the release
-      # file's name, and a WinUI app with a different name can't find its resources.
       # Tags with a suffix (v1.3.0-beta.1) become pre-releases, which the in-app update check ignores.
       - name: Create the GitHub release
         env:
@@ -91,7 +91,7 @@ jobs:
         run: |
           prerelease=""
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then prerelease="--prerelease"; fi
-          gh release create "$GITHUB_REF_NAME" SharePointTermStoreManager.exe \
+          gh release create "$GITHUB_REF_NAME" "$ZIP" \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \

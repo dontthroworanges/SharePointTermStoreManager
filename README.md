@@ -37,16 +37,18 @@ choose to delete it too.
 ## Updates
 **Settings › About › Check for updates** (and, unless turned off, every start) asks GitHub for the latest release of
 [dontthroworanges/SharePointTermStoreManager](https://github.com/dontthroworanges/SharePointTermStoreManager). If its
-tag (e.g. `v0.2.0`) is newer than the app's `<Version>`, the release's `.exe` is downloaded in the background to
-`%LOCALAPPDATA%\SharePointTermStoreManager\Updates`, checked against GitHub's SHA-256 digest, and offered for install.
-Installing renames the running `.exe` to `.exe.old`, puts the new one in its place and restarts; the next start removes
-the `.old` file. If the app's folder needs admin rights, Windows asks for them.
+tag (e.g. `v0.2.0`) is newer than the app's `<Version>`, the release's `.zip` is downloaded in the background to
+`%LOCALAPPDATA%\SharePointTermStoreManager\Updates`, checked against GitHub's SHA-256 digest, extracted, and offered
+for install. Installing closes the app and hands over to the launcher from the new release, which replaces the `app`
+folder (keeping the old one as `app.old` until the new one is in place), updates the launcher, and starts the new
+version. If the app's folder needs admin rights, Windows asks for them. Only a copy running from a release folder
+(the launcher with `app\` beside it) can update itself; a build from `bin\` can't.
 
 ## Continuous integration and releases
 [![Build](https://github.com/dontthroworanges/SharePointTermStoreManager/actions/workflows/build.yml/badge.svg)](https://github.com/dontthroworanges/SharePointTermStoreManager/actions/workflows/build.yml)
 
-GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)) builds the single-file `.exe` on every
-push to `main` and every pull request. Each run's `.exe` can be downloaded from the run's **Artifacts** section on the
+GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)) builds the release `.zip` on every
+push to `main` and every pull request. Each run's `.zip` can be downloaded from the run's **Artifacts** section on the
 Actions tab for 14 days.
 
 To publish a release:
@@ -58,22 +60,42 @@ To publish a release:
    git push origin v1.3.0
    ```
 
-The workflow builds the `.exe`, checks the tag matches `<Version>` (it stops if not), and creates a GitHub release with
-`SharePointTermStoreManager.exe` attached and notes generated from the commits. Installed copies pick it up on their
-next update check. A tag with a suffix, such as `v1.3.0-beta.1`, makes a pre-release, which the update check ignores.
+The workflow builds the `.zip`, checks the tag matches `<Version>` (it stops if not), and creates a GitHub release with
+`SharePointTermStoreManager-win-x64.zip` attached and notes generated from the commits. Installed copies pick it up on
+their next update check. A tag with a suffix, such as `v1.3.0-beta.1`, makes a pre-release, which the update check
+ignores.
 
-To build the same `.exe` locally (also the VS Code `publish` task):
+To build the same release locally (also the VS Code `publish` task):
 
 ```
-dotnet publish SharePointTermStoreManager/SharePointTermStoreManager.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o publish/win-x64
+./build/publish.ps1 -Zip
 ```
 
-This produces `publish/win-x64/SharePointTermStoreManager.exe`. If you attach it to a release by hand, keep its file
-name: an update saves the new `.exe` under the release file's name, in place of the running one. If you publish more
-than one architecture, include `x64`, `x86` or `arm64` in each asset's name.
+This produces the release folder and its `.zip` (`-Runtime win-x86` or `win-arm64` for other architectures):
+
+```
+publish/
+  SharePointTermStoreManager-win-x64.zip     what a release carries
+  win-x64/SharePointTermStoreManager/
+    SharePointTermStoreManager.exe           the launcher: run this
+    app/                                     the app and all its runtime files
+      SharePointTermStoreManager.exe
+```
+
+If you attach a `.zip` to a release by hand, keep its name: the updater picks the asset ending in its architecture
+(`-win-x64.zip`, `-win-arm64.zip`, …).
+
+## Project layout
+| Folder | What it is |
+| --- | --- |
+| `SharePointTermStoreManager/` | The WinUI 3 app. |
+| `SharePointTermStoreManager.Launcher/` | The small `.exe` at the top of the release folder. It starts `app\SharePointTermStoreManager.exe` and installs updates. It targets .NET Framework 4.7.2, which Windows includes, so it needs no runtime of its own. |
+| `build/` | `publish.ps1`, which builds the release folder and `.zip`. |
+| `design/` | The app icon's source and the script that builds `AppIcon.ico`. |
 
 ## Install options
-The app is a single portable `.exe` that runs from any folder, with nothing to install. To add it to the Start menu,
+The app is a portable folder that runs from anywhere, with nothing to install: extract the `.zip` and run
+`SharePointTermStoreManager.exe` at its top. Keep the `app` folder next to it. To add the app to the Start menu,
 turn on **Settings › About › Show in the Start menu**. This creates a shortcut for your account only, without admin
-rights. The app keeps the shortcut pointing at itself after it updates or moves. Don't rename the `.exe`: a WinUI app
-finds its resources by its own file name.
+rights. The app keeps the shortcut pointing at itself after it updates or moves. Don't rename
+`app\SharePointTermStoreManager.exe`: a WinUI app finds its resources by its own file name.

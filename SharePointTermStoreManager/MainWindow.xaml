@@ -129,6 +129,33 @@
                     Tag="export" />
             </NavigationView.MenuItems>
             <NavigationView.FooterMenuItems>
+                <!-- Search index status: opens IndexTip. The icon spins while the index is being read (see
+                     UpdateIndexIndicator); a caution badge shows when some term sets couldn't be read. -->
+                <NavigationViewItem
+                    x:Name="IndexNavItem"
+                    Content="Search index"
+                    SelectsOnInvoked="False"
+                    Tag="index">
+                    <NavigationViewItem.Icon>
+                        <FontIcon x:Name="IndexIcon" FontFamily="{StaticResource FluentIconsFont}" Glyph="{x:Bind h:FluentIcons.DatabaseSearch}">
+                            <FontIcon.RenderTransform>
+                                <RotateTransform x:Name="IndexIconRotation" />
+                            </FontIcon.RenderTransform>
+                        </FontIcon>
+                    </NavigationViewItem.Icon>
+                    <NavigationViewItem.InfoBadge>
+                        <InfoBadge
+                            x:Name="IndexBadge"
+                            Width="12"
+                            Height="12"
+                            MinWidth="12"
+                            MinHeight="12"
+                            Margin="0,3,1,0"
+                            Padding="0"
+                            Style="{StaticResource CautionIconInfoBadgeStyle}"
+                            Visibility="Collapsed" />
+                    </NavigationViewItem.InfoBadge>
+                </NavigationViewItem>
                 <!-- Divider above the profile button, inset so it stays visible in the compact rail. -->
                 <NavigationViewItemSeparator Margin="12,0" />
                 <NavigationViewItem
@@ -241,7 +268,7 @@
                                             Icon="{h:FluentIcon Icon=ArrowClockwise}"
                                             IsEnabled="False"
                                             Label="Refresh"
-                                            ToolTipService.ToolTip="Reload the term store (F5)">
+                                            ToolTipService.ToolTip="Reload the term store and its search index (F5)">
                                             <AppBarButton.KeyboardAccelerators>
                                                 <KeyboardAccelerator Key="F5" />
                                             </AppBarButton.KeyboardAccelerators>
@@ -317,5 +344,32 @@
                 </Grid>
             </Grid>
         </NavigationView>
+
+        <!-- Search index status, opened from IndexNavItem and kept current while open (UpdateIndexIndicator). -->
+        <TeachingTip
+            x:Name="IndexTip"
+            Title="Search index"
+            Grid.Row="1"
+            ActionButtonClick="IndexTip_ActionButtonClick"
+            IconSource="{h:FluentIconSource Icon=DatabaseSearch}"
+            IsLightDismissEnabled="True"
+            PreferredPlacement="RightBottom"
+            Target="{x:Bind IndexNavItem}">
+            <StackPanel Spacing="10">
+                <ProgressBar x:Name="IndexTipProgress" Visibility="Collapsed" />
+                <TextBlock x:Name="IndexTipDetail" TextWrapping="Wrap" />
+                <TextBlock
+                    x:Name="IndexTipProblems"
+                    Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                    IsTextSelectionEnabled="True"
+                    TextWrapping="Wrap"
+                    Visibility="Collapsed" />
+                <TextBlock
+                    x:Name="IndexTipFootnote"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    Style="{StaticResource CaptionTextBlockStyle}"
+                    TextWrapping="Wrap" />
+            </StackPanel>
+        </TeachingTip>
     </Grid>
 </Window>

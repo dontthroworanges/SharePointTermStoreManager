@@ -1,5 +1,5 @@
-using System.ComponentModel;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Net.Http.Headers;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -9,17 +9,25 @@ using System.Text.Json.Serialization;
 
 namespace SharePointTermStoreManager.Services;
 
-/// <summary>A newer release on GitHub, downloaded and ready to install.</summary>
-public sealed record UpdateInfo(Version Version, string TagName, string ReleaseUrl, string? Notes, string DownloadedFile);
+/// <summary>A newer release on GitHub, downloaded, extracted and ready to install.</summary>
+/// <param name="PackageFolder">The extracted release: the launcher, with app\ beside it.</param>
+public sealed record UpdateInfo(Version Version, string TagName, string ReleaseUrl, string? Notes, string PackageFolder);
 
 /// <summary>
-/// Checks the project's GitHub releases for a newer version (by the release's tag, e.g. "v0.2.0"), downloads its .exe
-/// in the background, and installs it by swapping it in for the running .exe and restarting.
+/// Checks the project's GitHub releases for a newer version (by the release's tag, e.g. "v0.2.0"), downloads and
+/// extracts its .zip in the background, and installs it with the launcher.
 /// </summary>
 /// <remarks>
-/// Windows won't let a running .exe be overwritten, but it can be renamed. So installing renames the running file to
-/// "&lt;name&gt;.exe.old", copies the new one into its place and starts it; the next start deletes the .old file.
-/// If the app's folder isn't writable (e.g. Program Files), the rename and copy run elevated, after a UAC prompt.
+/// <para>A release is a folder, zipped:</para>
+/// <code>
+/// SharePointTermStoreManager.exe   the launcher (SharePointTermStoreManager.Launcher)
+/// app\                             this app and all its runtime files
+/// </code>
+/// <para>
+/// A running app can't replace its own files, so installing starts the launcher from the extracted release with
+/// <c>--apply-update</c> and closes. The launcher waits for the app to exit, swaps the install folder's app\ for the
+/// new one (asking for admin rights itself if the folder needs them), and starts the new version.
+/// </para>
 /// </remarks>
 public static class UpdateService
 {
@@ -29,7 +37,11 @@ public static class UpdateService
     public const string ReleasesUrl = $"{RepoUrl}/releases";
     private const string LatestReleaseApi = $"https://api.github.com/repos/{Owner}/{Repo}/releases/latest";
 
-    private const string OldSuffix = ".old";
+    /// <summary>The app's own folder inside a release folder; must match the launcher.</summary>
+    private const string AppFolderName = "app";
+
+    /// <summary>The app's .exe, and the launcher's (they share the name).</summary>
+    private const string ExeName = "SharePointTermStoreManager.exe";
 
     /// <summary>Downloads are kept here until installed (and cleared on the next start).</summary>
     public static string DownloadFolder { get; } = Path.Combine(SettingsStore.DataFolder, "Updates");
@@ -37,8 +49,23 @@ public static class UpdateService
     /// <summary>This app's version (the csproj &lt;Version&gt;), as compared with release tags.</summary>
     public static Version CurrentVersion { get; } = Normalize(Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0));
 
-    /// <summary>The running .exe (the single-file bundle when published, not a temporary extraction).</summary>
+    /// <summary>The running .exe (app\SharePointTermStoreManager.exe in a release folder).</summary>
     public static string? ExecutablePath => Environment.ProcessPath;
+
+    /// <summary>
+    /// The release folder this copy runs from (the one holding the launcher and app\), or null when it isn't laid out
+    /// that way, e.g. a build from bin\. Only a copy in a release folder can update itself.
+    /// </summary>
+    public static string? InstallFolder { get; } = FindInstallFolder();
+
+    private static string? FindInstallFolder()
+    {
+        var appFolder = Path.GetDirectoryName(ExecutablePath);
+        if (appFolder == null || !string.Equals(Path.GetFileName(appFolder), AppFolderName, StringComparison.OrdinalIgnoreCase))
+            return null;
+        var installFolder = Path.GetDirectoryName(appFolder);
+        return installFolder != null && File.Exists(Path.Combine(installFolder, ExeName)) ? installFolder : null;
+    }
 
     private static readonly HttpClient s_http = CreateClient();
 
@@ -83,7 +110,8 @@ public static class UpdateService
 
     /// <summary>
     /// Finds the latest release. Returns null when this version is current (or newer). When there's a newer one,
-    /// downloads its .exe in the background, verifies it against the digest GitHub publishes, and returns it.
+    /// downloads its .zip in the background, verifies it against the digest GitHub publishes, extracts it, and
+    /// returns it.
     /// A call while a check is already running joins that check rather than starting another download.
     /// </summary>
     /// <exception cref="UpdateException">The release couldn't be read or downloaded.</exception>
@@ -111,14 +139,17 @@ public static class UpdateService
             }
 
             AvailableVersion = latest;
-            if (ReadyUpdate is { } done && done.Version == latest && File.Exists(done.DownloadedFile))
+            if (ReadyUpdate is { } done && done.Version == latest && Directory.Exists(done.PackageFolder))
             {
                 SetState(UpdateState.Ready);
                 return done;
             }
 
+            if (InstallFolder == null)
+                throw new UpdateException($"Version {latest.ToString(3)} is available. This copy isn't running from a release folder, so it can't update itself: get the new version from GitHub.");
+
             var asset = PickAsset(release.Assets)
-                ?? throw new UpdateException($"Version {latest.ToString(3)} is available, but its release has no .exe to download. Get it from GitHub instead.");
+                ?? throw new UpdateException($"Version {latest.ToString(3)} is available, but its release has no .zip to download. Get it from GitHub instead.");
 
             SetState(UpdateState.Downloading);
             Action<double> progress = fraction =>
@@ -128,8 +159,8 @@ public static class UpdateService
                 DownloadPercent = percent;
                 StateChanged?.Invoke(null, EventArgs.Empty);
             };
-            var file = await DownloadAsync(asset, latest, progress, CancellationToken.None);
-            ReadyUpdate = new UpdateInfo(latest, release.TagName, release.HtmlUrl ?? ReleasesUrl, release.Body, file);
+            var package = await DownloadAsync(asset, latest, progress, CancellationToken.None);
+            ReadyUpdate = new UpdateInfo(latest, release.TagName, release.HtmlUrl ?? ReleasesUrl, release.Body, package);
             SetState(UpdateState.Ready);
             return ReadyUpdate;
         }
@@ -173,27 +204,31 @@ public static class UpdateService
     }
 
     /// <summary>
-    /// The release's .exe for this machine: one named for this architecture (e.g. "…-arm64.exe") if there is one,
-    /// otherwise one named like this app, otherwise the only .exe.
+    /// The release's .zip for this machine: the one named for this architecture ("…-win-x64.zip", "…-win-arm64.zip")
+    /// if there is one, otherwise the only .zip named like the app.
     /// </summary>
     private static GitHubAsset? PickAsset(List<GitHubAsset>? assets)
     {
-        var exes = (assets ?? []).Where(a => a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && a.BrowserDownloadUrl != null).ToList();
-        if (exes.Count == 0) return null;
+        var zips = (assets ?? [])
+            .Where(a => a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                        && a.Name.StartsWith(Repo, StringComparison.OrdinalIgnoreCase)
+                        && a.BrowserDownloadUrl != null)
+            .ToList();
+        if (zips.Count == 0) return null;
 
-        string arch = RuntimeInformation.ProcessArchitecture.ToString(); // X64, X86, Arm64
-        string exeName = Path.GetFileName(ExecutablePath) ?? "SharePointTermStoreManager.exe";
-        return exes.FirstOrDefault(a => a.Name.Contains(arch, StringComparison.OrdinalIgnoreCase))
-            ?? exes.FirstOrDefault(a => string.Equals(a.Name, exeName, StringComparison.OrdinalIgnoreCase))
-            ?? (exes.Count == 1 ? exes[0] : exes.FirstOrDefault(a => a.Name.StartsWith(Repo, StringComparison.OrdinalIgnoreCase)));
+        string rid = "win-" + RuntimeInformation.ProcessArchitecture.ToString(); // win-X64, win-X86, win-Arm64
+        return zips.FirstOrDefault(a => Path.GetFileNameWithoutExtension(a.Name).EndsWith(rid, StringComparison.OrdinalIgnoreCase))
+            ?? (zips.Count == 1 ? zips[0] : null);
     }
 
+    /// <summary>Downloads the release's .zip, checks it, and extracts it. Returns the extracted folder.</summary>
     private static async Task<string> DownloadAsync(GitHubAsset asset, Version version, Action<double>? progress, CancellationToken cancel)
     {
         var folder = Path.Combine(DownloadFolder, version.ToString(3));
         Directory.CreateDirectory(folder);
         var target = Path.Combine(folder, asset.Name);
         var partial = target + ".download";
+        var package = Path.Combine(folder, "package");
 
         try
         {
@@ -223,8 +258,23 @@ public static class UpdateService
             if (expected != null && !string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
                 throw new UpdateException("The downloaded update didn't match the release's checksum, so it wasn't kept. Try again later.");
 
-            File.Move(partial, target, overwrite: true);
-            return target;
+            // Extract it now rather than at install time, so a broken download is reported here, not after the
+            // user has agreed to restart.
+            if (Directory.Exists(package)) Directory.Delete(package, recursive: true);
+            try
+            {
+                ZipFile.ExtractToDirectory(partial, package);
+            }
+            catch (InvalidDataException ex)
+            {
+                throw new UpdateException("The downloaded update isn't a valid .zip, so it wasn't kept. Try again later.", ex);
+            }
+            if (!File.Exists(Path.Combine(package, ExeName)) || !File.Exists(Path.Combine(package, AppFolderName, ExeName)))
+            {
+                Directory.Delete(package, recursive: true);
+                throw new UpdateException($"The downloaded update doesn't contain {ExeName} and {AppFolderName}\\{ExeName}. Get it from GitHub instead.");
+            }
+            return package;
         }
         catch (HttpRequestException ex)
         {
@@ -241,106 +291,58 @@ public static class UpdateService
     }
 
     /// <summary>
-    /// Replaces the running .exe with the downloaded one, in the same folder, and starts it. The caller then closes
-    /// this instance. The new file takes the release's file name (normally SharePointTermStoreManager.exe, the same as
-    /// the running one; a copy with another name, e.g. a renamed download, is replaced by the release's name).
-    /// Returns false if the user declined the UAC prompt needed for a protected folder.
+    /// Starts the downloaded release's launcher to install it into <see cref="InstallFolder"/>. The caller then closes
+    /// this instance at once: the launcher waits for it to exit, replaces app\, and starts the new version. If the
+    /// folder needs admin rights, the launcher asks for them, and reports it if the user declines.
     /// </summary>
-    /// <exception cref="UpdateException">The files couldn't be swapped.</exception>
-    public static bool Install(UpdateInfo update)
+    /// <exception cref="UpdateException">The launcher couldn't be started.</exception>
+    public static void Install(UpdateInfo update)
     {
-        var exe = ExecutablePath ?? throw new UpdateException("Couldn't find where the app is running from.");
-        if (!File.Exists(update.DownloadedFile)) throw new UpdateException("The downloaded update is missing. Check for updates again.");
-        var old = exe + OldSuffix;
-        var target = Path.Combine(Path.GetDirectoryName(exe)!, Path.GetFileName(update.DownloadedFile));
+        var target = InstallFolder
+            ?? throw new UpdateException("This copy isn't running from a release folder, so it can't update itself. Get the new version from GitHub.");
+        var launcher = Path.Combine(update.PackageFolder, ExeName);
+        if (!File.Exists(launcher) || !File.Exists(Path.Combine(update.PackageFolder, AppFolderName, ExeName)))
+            throw new UpdateException("The downloaded update is missing. Check for updates again.");
 
         try
         {
-            TryDelete(old);
-            // A running .exe can't be overwritten or deleted, but it can be renamed.
-            File.Move(exe, old);
-            try
+            var start = new ProcessStartInfo(launcher)
             {
-                File.Copy(update.DownloadedFile, target, overwrite: true);
-            }
-            catch
-            {
-                File.Move(old, exe); // put the running version back
-                throw;
-            }
+                UseShellExecute = false,
+                WorkingDirectory = update.PackageFolder,
+            };
+            foreach (var arg in new[] { "--apply-update", "--target", target, "--wait", Environment.ProcessId.ToString() })
+                start.ArgumentList.Add(arg);
+            using var process = Process.Start(start) ?? throw new UpdateException("Couldn't start the installer.");
         }
-        catch (UnauthorizedAccessException)
+        catch (System.ComponentModel.Win32Exception ex)
         {
-            if (!InstallElevated(exe, old, update.DownloadedFile, target)) return false;
-        }
-        catch (IOException ex)
-        {
-            throw new UpdateException($"Couldn't replace {Path.GetFileName(exe)}: {ex.Message}", ex);
-        }
-
-        Process.Start(new ProcessStartInfo(target) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(target) });
-        return true;
-    }
-
-    /// <summary>Does the rename and copy from an elevated PowerShell, for an app in a folder only admins can write to.</summary>
-    private static bool InstallElevated(string exe, string old, string downloaded, string target)
-    {
-        static string Quote(string path) => "'" + path.Replace("'", "''") + "'";
-        var script =
-            "$ErrorActionPreference = 'Stop'; " +
-            $"if (Test-Path -LiteralPath {Quote(old)}) {{ Remove-Item -LiteralPath {Quote(old)} -Force }}; " +
-            $"Move-Item -LiteralPath {Quote(exe)} -Destination {Quote(old)}; " +
-            $"try {{ Copy-Item -LiteralPath {Quote(downloaded)} -Destination {Quote(target)} -Force }} " +
-            $"catch {{ Move-Item -LiteralPath {Quote(old)} -Destination {Quote(exe)}; exit 1 }}";
-        var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
-
-        try
-        {
-            using var process = Process.Start(new ProcessStartInfo("powershell.exe",
-                $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {encoded}")
-            {
-                UseShellExecute = true,
-                Verb = "runas",
-                WindowStyle = ProcessWindowStyle.Hidden,
-            }) ?? throw new UpdateException("Couldn't start the installer.");
-            process.WaitForExit();
-            if (process.ExitCode != 0 || !File.Exists(target))
-                throw new UpdateException($"Couldn't replace {Path.GetFileName(exe)} in {Path.GetDirectoryName(exe)}.");
-            return true;
-        }
-        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) // ERROR_CANCELLED: UAC prompt declined
-        {
-            return false;
+            throw new UpdateException($"Couldn't start the installer: {ex.Message}", ex);
         }
     }
 
     /// <summary>At startup: removes the previous version left by an update, and downloads no longer needed.</summary>
     public static void CleanUpAfterUpdate() => _ = Task.Run(async () =>
     {
-        // The previous version was renamed to "<its name>.exe.old" (its name may differ from this one's), so look
-        // for any. Right after an update it may still be closing, so it can't be deleted straight away.
-        if (Path.GetDirectoryName(ExecutablePath) is { Length: > 0 } folder)
+        // The launcher normally removes app.old itself; this catches one it couldn't.
+        if (InstallFolder != null)
         {
-            for (int attempt = 0; attempt < 10; attempt++)
+            var old = Path.Combine(InstallFolder, AppFolderName + ".old");
+            try
             {
-                string[] leftovers;
-                try
-                {
-                    leftovers = Directory.GetFiles(folder, $"{Repo}*.exe{OldSuffix}");
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"Could not look for the previous version: {ex.Message}");
-                    break;
-                }
-                if (leftovers.Length == 0) break;
-                if (attempt > 0) await Task.Delay(TimeSpan.FromSeconds(1));
-                foreach (var old in leftovers) TryDelete(old);
+                if (Directory.Exists(old)) Directory.Delete(old, recursive: true);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Could not remove the previous version: {ex.Message}");
             }
         }
-        try
+
+        // Right after an update the launcher that installed it, which runs from the download, may still be closing.
+        for (int attempt = 0; attempt < 5 && Directory.Exists(DownloadFolder); attempt++)
         {
-            if (Directory.Exists(DownloadFolder))
+            if (attempt > 0) await Task.Delay(TimeSpan.FromSeconds(2));
+            try
             {
                 foreach (var dir in Directory.GetDirectories(DownloadFolder))
                 {
@@ -348,11 +350,12 @@ public static class UpdateService
                     if (Version.TryParse(Path.GetFileName(dir), out var v) && Normalize(v) > CurrentVersion) continue;
                     Directory.Delete(dir, recursive: true);
                 }
+                break;
             }
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"Could not clean up old updates: {ex.Message}");
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Could not clean up old updates: {ex.Message}");
+            }
         }
     });
 
